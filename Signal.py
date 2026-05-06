@@ -2,23 +2,16 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from scipy.stats import skew, kurtosis, entropy
-
+from scipy.signal import savgol_filter, medfilt, butter, filtfilt
 
 class Signal:
     """
-    Класс для хранения и анализа сигналов коаксиальной трёхканальной
+    Класс для хранения и оконного анализа сигналов коаксиальной
     фотодиодной системы.
 
-    Основные каналы:
-    - visible   — канал видимого диапазона;
-    - reflected — канал отражённого лазерного излучения;
-    - infrared  — инфракрасный канал.
-
-    Канал unknown сохраняется, но в основной анализ пока не включается,
-    так как его физический смысл не установлен.
+    Основной объект анализа — окно сигнала. Для каждого окна рассчитываются
+    временные, межканальные и FFT-признаки.
     """
-
-    CHANNEL_NAMES = ["visible", "reflected", "infrared"]
 
     def __init__(
         self,
@@ -30,84 +23,65 @@ class Signal:
         reflected,
         infrared,
         power=None,
+        h_i=None,
     ):
         self.filename = filename
         self.header = header
 
-        # Пока частота дискретизации считается равной 1,
-        # поэтому time фактически соответствует номеру отсчёта.
         self.time = np.array(time, dtype=float)
 
-        # Все сигналы переводятся в float, чтобы дальше корректно
-        # выполнять нормировку, FFT и статистические вычисления.
         self.unknown = np.array(unknown, dtype=float)
         self.visible = np.array(visible, dtype=float)
         self.reflected = np.array(reflected, dtype=float)
         self.infrared = np.array(infrared, dtype=float)
 
-        # Копии исходных сигналов нужны на случай, если позже будут
-        # применяться фильтрация, нормировка или другая обработка.
-        self.original_unknown = self.unknown.copy()
         self.original_visible = self.visible.copy()
         self.original_reflected = self.reflected.copy()
         self.original_infrared = self.infrared.copy()
 
-        # Мощность лазерного излучения, соответствующая данному измерению.
         self.power = power
+        self.h_i = h_i
 
-    # ------------------------------------------------------------------
-    # Восстановление исходных сигналов
-    # ------------------------------------------------------------------
-
-    def restore_unknown(self):
-        self.unknown = self.original_unknown.copy()
-
-    def restore_visible(self):
+    def restore_signals(self):
+        """
+        Восстановить исходные сигналы после фильтрации.
+        """
         self.visible = self.original_visible.copy()
-
-    def restore_reflected(self):
         self.reflected = self.original_reflected.copy()
-
-    def restore_infrared(self):
         self.infrared = self.original_infrared.copy()
 
-    def restore_all(self):
-        """Восстановить все каналы к исходному состоянию."""
-        self.restore_unknown()
-        self.restore_visible()
-        self.restore_reflected()
-        self.restore_infrared()
-
     # ------------------------------------------------------------------
-    # Визуализация временных сигналов
+    # Визуализация
     # ------------------------------------------------------------------
 
-    def plot_data(self):
+    def plot_data(self, output_file="photodiode_time_signals.png", show=True):
         """
-        Построить временные реализации основных трёх каналов:
-        visible, reflected, infrared.
+        Построить временные реализации трёх основных каналов.
         """
         fig, axes = plt.subplots(3, 1, figsize=(12, 8), sharex=True)
 
-        channels = {
-            "visible": {
+        channels = [
+            {
+                "name": "visible",
+                "title": "Канал видимого излучения",
                 "values": self.visible,
                 "color": "#66130F",
-                "title": "Канал видимого излучения",
             },
-            "reflected": {
+            {
+                "name": "reflected",
+                "title": "Канал отражённого излучения",
                 "values": self.reflected,
                 "color": "#B7743B",
-                "title": "Канал отражённого излучения",
             },
-            "infrared": {
+            {
+                "name": "infrared",
+                "title": "Канал инфракрасного излучения",
                 "values": self.infrared,
                 "color": "#142421",
-                "title": "Канал инфракрасного излучения",
             },
-        }
+        ]
 
-        for ax, channel in zip(axes, channels.values()):
+        for ax, channel in zip(axes, channels):
             ax.plot(
                 self.time,
                 channel["values"],
@@ -131,74 +105,99 @@ class Signal:
         )
 
         plt.tight_layout(rect=[0, 0, 1, 0.96])
-        plt.savefig("photodiode_time_signals.png", dpi=600)
-        plt.show()
+        plt.savefig(output_file, dpi=600)
+
+        if show:
+            plt.show()
+        else:
+            plt.close()
 
     # ------------------------------------------------------------------
-    # Служебные методы для расчёта признаков
+    # Служебные методы
     # ------------------------------------------------------------------
 
     def _safe_div(self, numerator, denominator):
         """
         Безопасное деление.
-
-        Если знаменатель равен нулю, возвращается NaN.
-        Это удобнее, чем получать ошибку или бесконечность.
         """
         if denominator == 0:
             return np.nan
         return numerator / denominator
 
     def _rms(self, x):
-        """Среднеквадратичное значение сигнала."""
+        """
+        Среднеквадратичное значение сигнала.
+        """
         return np.sqrt(np.mean(x ** 2))
 
     def _energy(self, x):
-        """Энергия сигнала как сумма квадратов отсчётов."""
+        """
+        Энергия сигнала.
+        """
         return np.sum(x ** 2)
 
     def _iqr(self, x):
-        """Межквартильный размах."""
+        """
+        Межквартильный размах.
+        """
         return np.percentile(x, 75) - np.percentile(x, 25)
 
     def _snr(self, x):
         """
         Условная оценка отношения сигнал/шум.
-
-        В качестве уровня сигнала используется RMS,
-        в качестве уровня шума — стандартное отклонение.
         """
         return self._safe_div(self._rms(x), np.std(x))
 
     def _spike_count(self, x, k=5):
         """
         Число выраженных всплесков сигнала.
-
-        Всплеском считается отсчёт, превышающий mean + k * std.
         """
         threshold = np.mean(x) + k * np.std(x)
         return np.sum(x > threshold)
 
-    def _signal_entropy(self, x, bins=2048):
+    def _signal_entropy(self, x, bins=512):
         """
         Энтропия распределения амплитуд сигнала.
-
-        Признак характеризует сложность/разброс распределения
-        значений сигнала во временной области.
         """
         hist, _ = np.histogram(x, bins=bins, density=True)
         hist = hist[hist > 0]
+
+        if len(hist) == 0:
+            return np.nan
+
         return entropy(hist)
 
     def _corr(self, x, y):
         """
         Коэффициент корреляции между двумя сигналами.
         """
+        if np.std(x) == 0 or np.std(y) == 0:
+            return np.nan
+
         return np.corrcoef(x, y)[0, 1]
+
+    def _defect_label(self):
+        """
+        Бинарная метка по h_i.
+
+        h_i = 0  — полное проплавление;
+        h_i > 0  — неполное проплавление.
+        """
+        if self.h_i is None:
+            return None
+
+        if np.isclose(self.h_i, 0):
+            return "full_penetration"
+
+        return "incomplete_penetration"
+
+    # ------------------------------------------------------------------
+    # Временные признаки
+    # ------------------------------------------------------------------
 
     def _time_features(self, x, prefix):
         """
-        Рассчитать набор базовых временных признаков для одного канала.
+        Рассчитать временные признаки одного канала в пределах окна.
         """
         return {
             f"{prefix}_mean": np.mean(x),
@@ -207,7 +206,6 @@ class Signal:
             f"{prefix}_min": np.min(x),
             f"{prefix}_max": np.max(x),
             f"{prefix}_peak_to_peak": np.ptp(x),
-            f"{prefix}_sum": np.sum(x),
             f"{prefix}_energy": self._energy(x),
             f"{prefix}_skewness": skew(x),
             f"{prefix}_kurtosis": kurtosis(x),
@@ -219,7 +217,7 @@ class Signal:
 
     def _interchannel_features(self, visible, reflected, infrared):
         """
-        Рассчитать межканальные признаки для visible, reflected и infrared.
+        Рассчитать межканальные признаки в пределах окна.
         """
         visible_mean = np.mean(visible)
         reflected_mean = np.mean(reflected)
@@ -230,313 +228,34 @@ class Signal:
         infrared_energy = self._energy(infrared)
 
         return {
-            "visible_to_infrared_mean_ratio": self._safe_div(visible_mean, infrared_mean),
-            "visible_to_reflected_mean_ratio": self._safe_div(visible_mean, reflected_mean),
-            "infrared_to_reflected_mean_ratio": self._safe_div(infrared_mean, reflected_mean),
-
-            "visible_to_infrared_energy_ratio": self._safe_div(visible_energy, infrared_energy),
-            "visible_to_reflected_energy_ratio": self._safe_div(visible_energy, reflected_energy),
-            "infrared_to_reflected_energy_ratio": self._safe_div(infrared_energy, reflected_energy),
-
+            "visible_to_infrared_mean_ratio": self._safe_div(
+                visible_mean,
+                infrared_mean,
+            ),
+            "visible_to_reflected_mean_ratio": self._safe_div(
+                visible_mean,
+                reflected_mean,
+            ),
+            "infrared_to_reflected_mean_ratio": self._safe_div(
+                infrared_mean,
+                reflected_mean,
+            ),
+            "visible_to_infrared_energy_ratio": self._safe_div(
+                visible_energy,
+                infrared_energy,
+            ),
+            "visible_to_reflected_energy_ratio": self._safe_div(
+                visible_energy,
+                reflected_energy,
+            ),
+            "infrared_to_reflected_energy_ratio": self._safe_div(
+                infrared_energy,
+                reflected_energy,
+            ),
             "corr_visible_reflected": self._corr(visible, reflected),
             "corr_visible_infrared": self._corr(visible, infrared),
             "corr_reflected_infrared": self._corr(reflected, infrared),
         }
-
-    # ------------------------------------------------------------------
-    # Свойства: признаки visible-канала
-    # ------------------------------------------------------------------
-
-    @property
-    def visible_mean(self):
-        return np.mean(self.visible)
-
-    @property
-    def visible_std(self):
-        return np.std(self.visible)
-
-    @property
-    def visible_rms(self):
-        return self._rms(self.visible)
-
-    @property
-    def visible_min(self):
-        return np.min(self.visible)
-
-    @property
-    def visible_max(self):
-        return np.max(self.visible)
-
-    @property
-    def visible_peak_to_peak(self):
-        return np.ptp(self.visible)
-
-    @property
-    def visible_sum(self):
-        return np.sum(self.visible)
-
-    @property
-    def visible_energy(self):
-        return self._energy(self.visible)
-
-    @property
-    def visible_skewness(self):
-        return skew(self.visible)
-
-    @property
-    def visible_kurtosis(self):
-        return kurtosis(self.visible)
-
-    @property
-    def visible_iqr(self):
-        return self._iqr(self.visible)
-
-    @property
-    def visible_snr(self):
-        return self._snr(self.visible)
-
-    @property
-    def visible_entropy(self):
-        return self._signal_entropy(self.visible)
-
-    @property
-    def visible_spike_count(self):
-        return self._spike_count(self.visible)
-
-    # ------------------------------------------------------------------
-    # Свойства: признаки reflected-канала
-    # ------------------------------------------------------------------
-
-    @property
-    def reflected_mean(self):
-        return np.mean(self.reflected)
-
-    @property
-    def reflected_std(self):
-        return np.std(self.reflected)
-
-    @property
-    def reflected_rms(self):
-        return self._rms(self.reflected)
-
-    @property
-    def reflected_min(self):
-        return np.min(self.reflected)
-
-    @property
-    def reflected_max(self):
-        return np.max(self.reflected)
-
-    @property
-    def reflected_peak_to_peak(self):
-        return np.ptp(self.reflected)
-
-    @property
-    def reflected_sum(self):
-        return np.sum(self.reflected)
-
-    @property
-    def reflected_energy(self):
-        return self._energy(self.reflected)
-
-    @property
-    def reflected_skewness(self):
-        return skew(self.reflected)
-
-    @property
-    def reflected_kurtosis(self):
-        return kurtosis(self.reflected)
-
-    @property
-    def reflected_iqr(self):
-        return self._iqr(self.reflected)
-
-    @property
-    def reflected_snr(self):
-        return self._snr(self.reflected)
-
-    @property
-    def reflected_entropy(self):
-        return self._signal_entropy(self.reflected)
-
-    @property
-    def reflected_spike_count(self):
-        return self._spike_count(self.reflected)
-
-    # ------------------------------------------------------------------
-    # Свойства: признаки infrared-канала
-    # ------------------------------------------------------------------
-
-    @property
-    def infrared_mean(self):
-        return np.mean(self.infrared)
-
-    @property
-    def infrared_std(self):
-        return np.std(self.infrared)
-
-    @property
-    def infrared_rms(self):
-        return self._rms(self.infrared)
-
-    @property
-    def infrared_min(self):
-        return np.min(self.infrared)
-
-    @property
-    def infrared_max(self):
-        return np.max(self.infrared)
-
-    @property
-    def infrared_peak_to_peak(self):
-        return np.ptp(self.infrared)
-
-    @property
-    def infrared_sum(self):
-        return np.sum(self.infrared)
-
-    @property
-    def infrared_energy(self):
-        return self._energy(self.infrared)
-
-    @property
-    def infrared_skewness(self):
-        return skew(self.infrared)
-
-    @property
-    def infrared_kurtosis(self):
-        return kurtosis(self.infrared)
-
-    @property
-    def infrared_iqr(self):
-        return self._iqr(self.infrared)
-
-    @property
-    def infrared_snr(self):
-        return self._snr(self.infrared)
-
-    @property
-    def infrared_entropy(self):
-        return self._signal_entropy(self.infrared)
-
-    @property
-    def infrared_spike_count(self):
-        return self._spike_count(self.infrared)
-
-    # ------------------------------------------------------------------
-    # Межканальные свойства
-    # ------------------------------------------------------------------
-
-    @property
-    def visible_to_infrared_mean_ratio(self):
-        return self._safe_div(self.visible_mean, self.infrared_mean)
-
-    @property
-    def visible_to_reflected_mean_ratio(self):
-        return self._safe_div(self.visible_mean, self.reflected_mean)
-
-    @property
-    def infrared_to_reflected_mean_ratio(self):
-        return self._safe_div(self.infrared_mean, self.reflected_mean)
-
-    @property
-    def visible_to_infrared_energy_ratio(self):
-        return self._safe_div(self.visible_energy, self.infrared_energy)
-
-    @property
-    def visible_to_reflected_energy_ratio(self):
-        return self._safe_div(self.visible_energy, self.reflected_energy)
-
-    @property
-    def infrared_to_reflected_energy_ratio(self):
-        return self._safe_div(self.infrared_energy, self.reflected_energy)
-
-    @property
-    def corr_visible_reflected(self):
-        return self._corr(self.visible, self.reflected)
-
-    @property
-    def corr_visible_infrared(self):
-        return self._corr(self.visible, self.infrared)
-
-    @property
-    def corr_reflected_infrared(self):
-        return self._corr(self.reflected, self.infrared)
-
-    # ------------------------------------------------------------------
-    # Глобальные признаки всего сигнала
-    # ------------------------------------------------------------------
-
-    @property
-    def get_features(self):
-        """
-        Получить глобальные признаки для всего активного участка сигнала.
-        """
-        features = {
-            "filename": self.filename,
-            "power": self.power,
-        }
-
-        features.update(self._time_features(self.visible, "visible"))
-        features.update(self._time_features(self.reflected, "reflected"))
-        features.update(self._time_features(self.infrared, "infrared"))
-
-        features.update(
-            self._interchannel_features(
-                self.visible,
-                self.reflected,
-                self.infrared,
-            )
-        )
-
-        return features
-
-    # ------------------------------------------------------------------
-    # Оконные временные признаки
-    # ------------------------------------------------------------------
-
-    def get_window_features(self, window_size=1000, step=500):
-        """
-        Рассчитать временные признаки в скользящих окнах.
-
-        window_size — длина окна в отсчётах;
-        step — шаг окна в отсчётах.
-        """
-        rows = []
-        window_index = 0
-        n = len(self.visible)
-
-        for begin in range(0, n - window_size + 1, step):
-            end = begin + window_size
-
-            visible_window = self.visible[begin:end]
-            reflected_window = self.reflected[begin:end]
-            infrared_window = self.infrared[begin:end]
-
-            row = {
-                "filename": self.filename,
-                "power": self.power,
-                "window_index": window_index,
-                "begin": begin,
-                "end": end,
-            }
-
-            row.update(self._time_features(visible_window, "visible"))
-            row.update(self._time_features(reflected_window, "reflected"))
-            row.update(self._time_features(infrared_window, "infrared"))
-
-            row.update(
-                self._interchannel_features(
-                    visible_window,
-                    reflected_window,
-                    infrared_window,
-                )
-            )
-
-            rows.append(row)
-            window_index += 1
-
-        return rows
 
     # ------------------------------------------------------------------
     # FFT-признаки
@@ -544,19 +263,14 @@ class Signal:
 
     def _fft_features(self, x, prefix, fs=1):
         """
-        Рассчитать FFT-признаки для одного окна одного канала.
-
-        Перед расчётом FFT сигнал центрируется и нормируется на стандартное
-        отклонение. Это позволяет анализировать не абсолютный уровень сигнала,
-        а относительную структуру его флуктуаций.
+        Рассчитать FFT-признаки одного канала в пределах окна.
         """
         x = np.asarray(x, dtype=float)
 
-        # Удаление постоянной составляющей
+        # Удаляем постоянную составляющую
         x = x - np.mean(x)
 
-        # Нормировка на стандартное отклонение.
-        # Если сигнал постоянный, нормировка не выполняется.
+        # Нормируем сигнал, чтобы сравнивать структуру колебаний
         x_std = np.std(x)
         if x_std != 0:
             x = x / x_std
@@ -571,7 +285,6 @@ class Signal:
 
         total_energy = np.sum(power)
 
-        # Поиск доминирующей частоты без учёта нулевой частоты
         if len(power) > 1:
             dominant_index = np.argmax(power[1:]) + 1
         else:
@@ -582,7 +295,6 @@ class Signal:
 
         max_freq = frequencies.max()
 
-        # Грубое деление спектра на низкую, среднюю и высокую области
         low_mask = frequencies <= 0.2 * max_freq
         mid_mask = (frequencies > 0.2 * max_freq) & (frequencies <= 0.6 * max_freq)
         high_mask = frequencies > 0.6 * max_freq
@@ -618,13 +330,23 @@ class Signal:
             f"{prefix}_fft_high_energy_ratio": high_ratio,
         }
 
-    def get_window_fft_features(self, window_size=1000, step=500, fs=1):
+    # ------------------------------------------------------------------
+    # Основной метод оконного анализа
+    # ------------------------------------------------------------------
+
+    def get_window_features(self, window_size=1000, step=500, fs=1):
         """
-        Рассчитать FFT-признаки в скользящих окнах.
+        Рассчитать признаки для всех окон сигнала.
+
+        В таблицу включаются:
+        - служебные параметры окна;
+        - временные признаки;
+        - межканальные признаки;
+        - FFT-признаки.
         """
         rows = []
-        window_index = 0
         n = len(self.visible)
+        window_index = 0
 
         for begin in range(0, n - window_size + 1, step):
             end = begin + window_size
@@ -636,11 +358,28 @@ class Signal:
             row = {
                 "filename": self.filename,
                 "power": self.power,
+                "h_i": self.h_i,
+                "defect_label": self._defect_label(),
                 "window_index": window_index,
                 "begin": begin,
                 "end": end,
             }
 
+            # Временные признаки
+            row.update(self._time_features(visible_window, "visible"))
+            row.update(self._time_features(reflected_window, "reflected"))
+            row.update(self._time_features(infrared_window, "infrared"))
+
+            # Межканальные признаки
+            row.update(
+                self._interchannel_features(
+                    visible_window,
+                    reflected_window,
+                    infrared_window,
+                )
+            )
+
+            # Частотные признаки
             row.update(self._fft_features(visible_window, "visible", fs=fs))
             row.update(self._fft_features(reflected_window, "reflected", fs=fs))
             row.update(self._fft_features(infrared_window, "infrared", fs=fs))
@@ -649,3 +388,73 @@ class Signal:
             window_index += 1
 
         return rows
+
+    # ------------------------------------------------------------------
+    # Методы фильтрации
+    # ------------------------------------------------------------------
+
+    def median_filter(self, kernel_size=5, visible=True, reflected=False, infrared=True):
+        """
+        Применить медианный фильтр к выбранным каналам.
+
+        По умолчанию reflected не фильтруется, так как этот канал
+        и так чрезмерно информативен для текущего набора данных.
+        """
+        if visible:
+            self.visible = medfilt(self.visible, kernel_size=kernel_size)
+
+        if reflected:
+            self.reflected = medfilt(self.reflected, kernel_size=kernel_size)
+
+        if infrared:
+            self.infrared = medfilt(self.infrared, kernel_size=kernel_size)
+
+    def savgol_filter(self, window_length=31, polyorder=3, visible=True, reflected=False, infrared=True):
+        """
+        Применить фильтр Савицкого--Голея к выбранным каналам.
+
+        window_length должен быть нечётным числом.
+        """
+        if visible:
+            self.visible = savgol_filter(
+                self.visible,
+                window_length=window_length,
+                polyorder=polyorder,
+            )
+
+        if reflected:
+            self.reflected = savgol_filter(
+                self.reflected,
+                window_length=window_length,
+                polyorder=polyorder,
+            )
+
+        if infrared:
+            self.infrared = savgol_filter(
+                self.infrared,
+                window_length=window_length,
+                polyorder=polyorder,
+            )
+
+    def butter_lowpass_filter(self, normal_cutoff=0.1, order=4, visible=True, reflected=False, infrared=True):
+        """
+        Применить низкочастотный фильтр Баттерворта к выбранным каналам.
+
+        normal_cutoff задаётся относительно частоты Найквиста:
+        0.1 означает 10 % от максимальной частоты дискретного спектра.
+        """
+        b, a = butter(
+            N=order,
+            Wn=normal_cutoff,
+            btype="low",
+            analog=False,
+        )
+
+        if visible:
+            self.visible = filtfilt(b, a, self.visible)
+
+        if reflected:
+            self.reflected = filtfilt(b, a, self.reflected)
+
+        if infrared:
+            self.infrared = filtfilt(b, a, self.infrared)
