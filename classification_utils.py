@@ -32,7 +32,7 @@ def load_window_features(filename=INPUT_FILE):
     return pd.read_excel(filename)
 
 
-def get_feature_columns(data, exclude_reflected=True):
+def get_feature_columns(data, exclude_reflected=False):
     """
     Получить список признаков для обучения.
 

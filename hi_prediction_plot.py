@@ -15,7 +15,7 @@ INPUT_FILE = "window_features.xlsx"
 OUTPUT_FILE = "hi_true_vs_predicted.png"
 
 MODEL_NAME = "GradientBoosting"
-
+ # "RandomForest"
 
 def plot_prediction_boxplot(y_true, y_pred, output_file, model_name):
     """

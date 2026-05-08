@@ -58,7 +58,7 @@ def plot_confusion_matrix(X, y, model_name, output_file, n_splits=5):
 
     display_labels = [
         "Полное\nпроплавление",
-        "Неполное\nпроплавление",
+        "Непровар",
     ]
 
     cm = confusion_matrix(
